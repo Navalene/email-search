@@ -138,6 +138,16 @@ class InvertedIndex:
 
     # ---------- searching ----------
 
+    # search() reads the lists through these two methods, so LoadedIndex
+    # (saved_search.py) can store them differently and reuse search() as is.
+    def _docs(self, tid):
+        """Sorted email ids that contain term `tid`."""
+        return self.doc_lists[tid]
+
+    def _positions(self, tid):
+        """Sorted global positions of term `tid`."""
+        return self.pos_lists[tid]
+
     def search(self, query):
         """Return the sorted ids of every email that contains `query` as a
         whole word (one word) or as an exact phrase (several words)."""
@@ -153,7 +163,7 @@ class InvertedIndex:
             tids.append(tid)
 
         if len(tids) == 1:
-            return self.doc_lists[tids[0]].tolist()
+            return self._docs(tids[0]).tolist()
 
         # Phrase search.
         # Pick the most common word as the "anchor" (word number a of the
@@ -161,7 +171,7 @@ class InvertedIndex:
         # anchor, so word i's positions shifted by +(a - i) must land
         # exactly on anchor positions. We only shift (and build sets from)
         # the smaller lists and stream the biggest list through unchanged.
-        pos_lists = [self.pos_lists[tid] for tid in tids]
+        pos_lists = [self._positions(tid) for tid in tids]
         a = max(range(len(tids)), key=lambda i: len(pos_lists[i]))
         others = sorted((i for i in range(len(tids)) if i != a),
                         key=lambda i: len(pos_lists[i]))   # rarest first
@@ -175,6 +185,7 @@ class InvertedIndex:
                 hits.intersection_update(shifted)
             if not hits:
                 return []
+        assert hits is not None   # a phrase has 2+ words, so the loop always ran
         hits.intersection_update(pos_lists[a])
 
         # Turn matching positions back into email ids. Positions come out
