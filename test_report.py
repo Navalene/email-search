@@ -78,7 +78,8 @@ def test_numbers():
     full = report.pick_latest(report.group_runs(as_strings(REAL_LIKE)), 255499)
     base, index, saved = full
     assert report.typical_ms(base) == 234.5
-    assert round(report.speedup(234.5, 0.3)) == 782
+    s = report.speedup(234.5, 0.3)
+    assert s is not None and round(s) == 782
     # index: 22.29 + n*0.0003 < 2.15 + n*0.2345 first holds at n = 86
     assert report.break_even(base, index) == 86
     assert report.break_even(base, saved) == 1      # starts faster, queries faster
