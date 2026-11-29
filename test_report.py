@@ -1,0 +1,150 @@
+"""
+test_report.py - tests for report.py (Step 6).
+
+Uses a made-up benchmark_results.csv in a temporary folder (no real data,
+and your real CSV is never touched), so it's safe to commit.
+Run from the project root:  python test_report.py
+"""
+
+import csv
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import report
+from bench import CSV_FIELDS, QUERIES, QUERY_SET
+
+
+def make_rows(engine, timestamp, docs, load_s, ram, ms, hits=100,
+              machine="Apple M1", query_set=QUERY_SET, queries=QUERIES, runs=5):
+    """One fake bench.py run: a row per query, every query taking `ms`."""
+    rows = []
+    for q in queries:
+        rows.append({
+            "timestamp": timestamp, "engine": engine, "query_set": query_set,
+            "docs": docs, "query": q, "hits": hits, "warmup": 1, "runs": runs,
+            "median_ms": ms, "p95_ms": ms, "min_ms": ms, "max_ms": ms,
+            "load_s": load_s, "peak_ram_mb": ram, "machine": machine,
+            "ram_gb": 8, "os": "macOS 26", "python": "3.15.2", "note": "",
+        })
+    return rows
+
+
+def as_strings(rows):
+    """csv.DictReader gives back strings, so the fakes should be strings too."""
+    return [{k: str(v) for k, v in r.items()} for r in rows]
+
+
+def write_csv(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+
+
+# Numbers shaped like the real Step 3-5 full runs
+REAL_LIKE = (
+    make_rows("baseline", "2026-11-26T01:00:00", 255499, 2.15, 585, 234.5)
+    + make_rows("index", "2026-11-26T04:00:00", 255499, 22.29, 663, 0.3)
+    + make_rows("saved", "2026-11-27T02:00:00", 255499, 0.35, 530, 0.3)
+)
+
+
+def test_grouping_and_picking():
+    rows = as_strings(
+        REAL_LIKE
+        # an older baseline run: must be ignored in favour of the newer one
+        + make_rows("baseline", "2026-11-25T01:00:00", 255499, 9.9, 999, 999)
+        # a 10k run: different size, must not be mixed in
+        + make_rows("index", "2026-11-28T01:00:00", 10000, 1.0, 100, 0.1)
+        # incomplete run (only 3 queries) and an old query set: both skipped
+        + make_rows("saved", "2026-11-29T01:00:00", 255499, 0.1, 1, 0.1, queries=QUERIES[:3])
+        + make_rows("saved", "2026-11-29T02:00:00", 255499, 0.1, 1, 0.1, query_set="v0")
+    )
+    runs = report.group_runs(rows)
+    assert len(runs) == 5, len(runs)
+    full = report.pick_latest(runs, 255499)
+    assert [r["engine"] for r in full] == ["baseline", "index", "saved"]
+    assert full[0]["load_s"] == 2.15            # the newer baseline run
+    assert full[2]["timestamp"] == "2026-11-27T02:00:00"
+    small = report.pick_latest(runs, 10000)
+    assert [r["engine"] for r in small] == ["index"]
+    assert report.pick_latest(runs, 12345) == []
+    print("picking runs: OK")
+
+
+def test_numbers():
+    full = report.pick_latest(report.group_runs(as_strings(REAL_LIKE)), 255499)
+    base, index, saved = full
+    assert report.typical_ms(base) == 234.5
+    assert round(report.speedup(234.5, 0.3)) == 782
+    # index: 22.29 + n*0.0003 < 2.15 + n*0.2345 first holds at n = 86
+    assert report.break_even(base, index) == 86
+    assert report.break_even(base, saved) == 1      # starts faster, queries faster
+    slow = dict(saved, load_s=5.0, median_ms={q: 500.0 for q in QUERIES})
+    assert report.break_even(base, slow) is None    # slower at everything: never
+
+    assert report.fmt_ms(234.5) == "234.5 ms"
+    assert report.fmt_ms(1234.5) == "1,234.5 ms"
+    assert report.fmt_ms(16.14) == "16.1 ms"
+    assert report.fmt_ms(0.3) == "0.30 ms"
+    assert report.fmt_ms(0.002) == "0.002 ms"
+    assert report.fmt_ms(0.0) == "<0.001 ms"
+    assert report.fmt_x(782.4) == "782x"
+    assert report.fmt_x(2.13) == "2.1x"
+    assert report.fmt_speedup(5.0, 0.0) == ">5,000x"
+    assert report.fmt_s(22.29) == "22.3 s"
+    assert report.fmt_s(0.35) == "0.35 s"
+    assert report.fmt_s(2345.0) == "39 min"
+    print("numbers and formatting: OK")
+
+
+def test_warnings():
+    rows = as_strings(
+        make_rows("baseline", "2026-11-26T01:00:00", 500, 1, 1, 10.0, machine="Apple M1")
+        + make_rows("index", "2026-11-26T02:00:00", 500, 1, 1, 0.1, hits=100, machine="Intel")
+        + make_rows("saved", "2026-11-26T03:00:00", 500, 1, 1, 0.1, hits=99, machine="Apple M1")
+    )
+    warnings = report.problems_and_notes(report.pick_latest(report.group_runs(rows), 500))
+    assert any("different machines" in w for w in warnings), warnings
+    assert any("exactly the same hits" in w for w in warnings), warnings
+    ok = report.problems_and_notes(report.pick_latest(report.group_runs(as_strings(REAL_LIKE)), 255499))
+    assert ok == [], ok
+    print("warnings: OK")
+
+
+def test_end_to_end():
+    with tempfile.TemporaryDirectory() as folder:
+        csv_path = Path(folder) / "benchmark_results.csv"
+        out = Path(folder) / "report.md"
+        write_csv(csv_path, REAL_LIKE + make_rows("index", "2026-11-26T03:00:00", 10000, 1, 1, 0.1))
+        result = subprocess.run(
+            [sys.executable, "report.py", "--csv", str(csv_path), "--out", str(out)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Report for 255,499 emails" in result.stdout   # biggest size by default
+        md = out.read_text(encoding="utf-8")
+        for expected in ["# Benchmark results", "| `baseline` |", "782x",
+                         "after 86 queries", "from the 1st query", "(reference)",
+                         "0.30 ms (782x)", "Apple M1, 8 GB RAM"]:
+            assert expected in md, f"missing in report: {expected!r}"
+        assert "Warning" not in md
+
+        # asking for a size that isn't there gives a clear error, not a crash
+        result = subprocess.run(
+            [sys.executable, "report.py", "--csv", str(csv_path), "--docs", "777",
+             "--out", str(out)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0 and "no runs on 777 emails" in result.stderr
+    print("full report: OK")
+
+
+if __name__ == "__main__":
+    test_grouping_and_picking()
+    test_numbers()
+    test_warnings()
+    test_end_to_end()
+    print("all tests passed")

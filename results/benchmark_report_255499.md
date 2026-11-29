@@ -1,0 +1,72 @@
+# Benchmark results
+
+- **Data:** 255,499 emails from the Enron dataset (deduplicated)
+- **Machine:** Apple M1, 8 GB RAM, macOS 27.0.1, Python 3.15.2
+- **Queries:** the same 10 queries for every engine (query set v1)
+- **Generated:** 2026-11-29 by `report.py` from `benchmark_results.csv`
+
+## Summary
+
+| Engine | How it works | Startup | Peak RAM | Typical query | Faster than baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `baseline` | Linear scan: substring check on every email | 1.99 s | 585 MB | 230.0 ms | (reference) |
+| `index` | Inverted index, built from emails.jsonl at startup | 22.3 s | 664 MB | 0.30 ms | 772x |
+| `saved` | Inverted index, loaded from a saved file | 0.44 s | 506 MB | 0.29 ms | 803x |
+
+Startup = loading the emails (baseline), building the index (`index`) or reading the saved index file (`saved`). Typical query = median of the 10 per-query medians below.
+
+## Time per query (median)
+
+| Query | `baseline` | `index` | `saved` |
+| --- | ---: | ---: | ---: |
+| meeting | 249.4 ms | 0.35 ms (706x) | 0.33 ms (749x) |
+| enron | 208.7 ms | 1.4 ms (150x) | 1.4 ms (153x) |
+| please | 239.1 ms | 1.4 ms (171x) | 1.4 ms (173x) |
+| california | 211.9 ms | 0.24 ms (898x) | 0.23 ms (910x) |
+| contract | 231.0 ms | 0.24 ms (951x) | 0.24 ms (963x) |
+| arbitration | 224.8 ms | 0.013 ms (17,294x) | 0.013 ms (17,294x) |
+| subpoena | 281.7 ms | 0.006 ms (46,950x) | 0.006 ms (46,950x) |
+| "conference call" | 229.0 ms | 7.8 ms (29x) | 8.0 ms (29x) |
+| "natural gas" | 242.4 ms | 16.0 ms (15x) | 16.3 ms (15x) |
+| zzyzxqv | 220.2 ms | <0.001 ms (>220,168x) | <0.001 ms (>220,168x) |
+
+In brackets: how many times faster than the baseline on that query.
+
+## Hit counts
+
+| Query | `baseline` | `index` | `saved` |
+| --- | ---: | ---: | ---: |
+| meeting | 30,037 | 27,861 | 27,861 |
+| enron | 114,436 | 112,591 | 112,591 |
+| please | 114,628 | 113,786 | 113,786 |
+| california | 19,187 | 19,098 | 19,098 |
+| contract | 28,123 | 20,319 | 20,319 |
+| arbitration | 1,096 | 1,091 | 1,091 |
+| subpoena | 714 | 501 | 501 |
+| "conference call" | 5,268 | 5,222 | 5,222 |
+| "natural gas" | 8,003 | 8,222 | 8,222 |
+| zzyzxqv | 0 | 0 | 0 |
+
+The baseline is a substring match ("meeting" also finds "meetings"), the index matches whole words, so the baseline finds more hits for common words. For phrases the index can find a few more, because it also matches "natural-gas" or a line break between the two words.
+
+## Cold start: startup + N typical queries
+
+| Engine | 1 query | 100 queries | 10,000 queries | Beats the baseline |
+| --- | ---: | ---: | ---: | ---: |
+| `baseline` | 2.22 s | 25.0 s | 38 min | - |
+| `index` | 22.3 s | 22.3 s | 25.2 s | after 89 queries |
+| `saved` | 0.44 s | 0.47 s | 3.30 s | from the 1st query |
+
+Estimated as startup + N x typical query time. Building the index costs time up front; this shows how quickly it pays for itself.
+
+## How it was measured
+
+- `bench.py` runs each query as a warm-up first (thrown away), then times each measured run with `time.perf_counter()`, after a `gc.collect()` so a garbage-collection pause never lands inside a run.
+- Each query's time is the median of its measured runs. The fast engines get more measured runs, because sub-millisecond times are noisier.
+- Each engine is a separate `python bench.py` run on the same machine and the same data, one after another, with other heavy apps closed.
+
+| Engine | Run at | Warm-up runs | Measured runs | Note |
+| --- | --- | ---: | ---: | --- |
+| `baseline` | 2026-11-29 14:33:41 | 1 | 5 | step6 |
+| `index` | 2026-11-29 14:34:56 | 1 | 50 | step6 |
+| `saved` | 2026-11-29 14:35:40 | 1 | 50 | step6 |
