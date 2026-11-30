@@ -1,5 +1,5 @@
 """
-test_report.py - tests for report.py (Steps 6 and 7).
+test_report.py - tests for report.py (Steps 6 to 8).
 
 Uses a made-up benchmark_results.csv in a temporary folder (no real data,
 and your real CSV is never touched), so it's safe to commit.
@@ -156,9 +156,31 @@ def test_postgres_engines():
     assert "from the 1st query" not in small_md, "postgres_like must not claim to win for good"
     md = report.render_markdown(full, report.build_tables(full), [], 255499, "x.csv")
     for expected in ["| `postgres_fts` |", "40 MB (client)", "47x", "11x slower",
-                     "database server's memory isn't included"]:
+                     "For PostgreSQL, startup", "server's own memory isn't included"]:
         assert expected in md, f"missing in report: {expected!r}"
+    assert "opensearch" not in md
     print("postgres engines: OK")
+
+
+def test_opensearch_engine():
+    """Step 8: OpenSearch shows up next to the others, RAM marked as client only."""
+    rows = as_strings(REAL_LIKE
+                      + make_rows("postgres_like", "2026-11-30T01:00:00", 255499, 0.01, 40, 1479.0)
+                      + make_rows("postgres_fts", "2026-11-30T02:00:00", 255499, 0.01, 40, 50.0)
+                      + make_rows("opensearch", "2026-12-01T01:00:00", 255499, 0.01, 41, 25.0))
+    full = report.pick_latest(report.group_runs(rows), 255499)
+    assert [r["engine"] for r in full][-1] == "opensearch"
+    assert report.fmt_ram(full[-1]) == "41 MB (client)"
+    assert report.beats_baseline(full[0], full[-1]) == "from the 1st query"
+    md = report.render_markdown(full, report.build_tables(full), [], 255499, "x.csv")
+    for expected in ["| `opensearch` |", "OpenSearch 3 (Lucene", "41 MB (client)",
+                     "For PostgreSQL and OpenSearch, startup", "25.0 ms (9.4x)",
+                     "should match `index` exactly"]:
+        assert expected in md, f"missing in report: {expected!r}"
+    only_os = [r for r in full if r["engine"] in ("baseline", "opensearch")]
+    md = report.render_markdown(only_os, report.build_tables(only_os), [], 255499, "x.csv")
+    assert "For OpenSearch, startup" in md and "postgres_like" not in md
+    print("opensearch engine: OK")
 
 
 def test_end_to_end():
@@ -194,5 +216,6 @@ if __name__ == "__main__":
     test_numbers()
     test_warnings()
     test_postgres_engines()
+    test_opensearch_engine()
     test_end_to_end()
     print("all tests passed")

@@ -1,5 +1,5 @@
 """
-report.py - Step 6: turn benchmark_results.csv into README-ready tables.
+report.py - Steps 6 to 8: turn benchmark_results.csv into README-ready tables.
 
 bench.py already measures every engine the same way and appends the
 numbers to benchmark_results.csv. This file never measures anything
@@ -24,7 +24,7 @@ Usage (run from the project root, with the venv active):
   python report.py --docs 10000     # the --limit 10000 runs instead
 
 Later engines show up in the report automatically once bench.py has saved
-a run for them: postgres_like and postgres_fts (Step 7), OpenSearch (Step 8).
+a run for them: postgres_like and postgres_fts (Step 7), opensearch (Step 8).
 """
 
 import argparse
@@ -45,10 +45,12 @@ DESCRIPTIONS = {
     "saved": "Inverted index, loaded from a saved file",
     "postgres_like": "PostgreSQL `ILIKE '%word%'`, no index (reads every row)",
     "postgres_fts": "PostgreSQL full-text search (`tsvector` + GIN index)",
+    "opensearch": "OpenSearch 3 (Lucene inverted index), phrase filter",
 }
 # Engines that run in a separate database server. bench.py can only
 # measure its own Python process, so their RAM is the client side only.
-SERVER_ENGINES = ("postgres_like", "postgres_fts")
+SERVER_ENGINES = ("postgres_like", "postgres_fts", "opensearch")
+POSTGRES_ENGINES = ("postgres_like", "postgres_fts")
 BASELINE = "baseline"
 COLD_START_QUERIES = [1, 100, 10_000]
 RESULTS_DIR = Path("results")
@@ -283,11 +285,15 @@ def build_tables(selected):
     note = ("Startup = loading the emails (baseline), building the index (`index`) or "
             "reading the saved index file (`saved`). Typical query = median of the "
             f"{len(QUERIES)} per-query medians below.")
-    if any(e in SERVER_ENGINES for e in engines):
-        note += (" For PostgreSQL, startup is only connecting to a database that was loaded "
+    servers = [name for name, group in (("PostgreSQL", POSTGRES_ENGINES),
+                                         ("OpenSearch", ("opensearch",)))
+               if any(e in group for e in engines)]
+    if servers:
+        who = " and ".join(servers)
+        note += (f" For {who}, startup is only connecting to a server that was loaded "
                  "beforehand (a one-time cost, like saving the index file), and peak RAM is "
-                 "only the Python client: the database server's memory isn't included. Its "
-                 "query times include the round trip to the server in Docker.")
+                 "only the Python client: the server's own memory isn't included. Query "
+                 "times include the round trip to the server in Docker.")
     tables.append((
         "Summary",
         ["Engine", "How it works", "Startup", "Peak RAM", "Typical query", "Faster than baseline"],
@@ -320,11 +326,14 @@ def build_tables(selected):
             "the index matches whole words, so the baseline finds more hits for common "
             "words. For phrases the index can find a few more, because it also matches "
             "\"natural-gas\" or a line break between the two words.")
-    if any(e in SERVER_ENGINES for e in engines):
+    if any(e in POSTGRES_ENGINES for e in engines):
         note += (" `postgres_like` uses the baseline's rules and `postgres_fts` uses the "
                  "index's word rules, so each should match its partner. `postgres_fts` can "
                  "miss a phrase deep inside a very long email, because Postgres stops "
                  "counting word positions after 16,383.")
+    if "opensearch" in engines:
+        note += (" `opensearch` uses the index's word rules (a custom analyzer) and has no "
+                 "position limit, so it should match `index` exactly.")
     tables.append((
         "Hit counts",
         ["Query"] + [f"`{e}`" for e in engines],

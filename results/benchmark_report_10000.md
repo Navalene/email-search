@@ -14,42 +14,43 @@
 | `saved` | Inverted index, loaded from a saved file | 0.02 s | 55 MB | 0.007 ms | 1,568x |
 | `postgres_like` | PostgreSQL `ILIKE '%word%'`, no index (reads every row) | 0.03 s | 45 MB (client) | 190.4 ms | 16x slower |
 | `postgres_fts` | PostgreSQL full-text search (`tsvector` + GIN index) | 0.04 s | 46 MB (client) | 2.3 ms | 5.2x |
+| `opensearch` | OpenSearch 3 (Lucene inverted index), phrase filter | 0.03 s | 43 MB (client) | 3.2 ms | 3.6x |
 
-Startup = loading the emails (baseline), building the index (`index`) or reading the saved index file (`saved`). Typical query = median of the 10 per-query medians below. For PostgreSQL, startup is only connecting to a database that was loaded beforehand (a one-time cost, like saving the index file), and peak RAM is only the Python client: the database server's memory isn't included. Its query times include the round trip to the server in Docker.
+Startup = loading the emails (baseline), building the index (`index`) or reading the saved index file (`saved`). Typical query = median of the 10 per-query medians below. For PostgreSQL and OpenSearch, startup is only connecting to a server that was loaded beforehand (a one-time cost, like saving the index file), and peak RAM is only the Python client: the server's own memory isn't included. Query times include the round trip to the server in Docker.
 
 ## Time per query (median)
 
-| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| meeting | 17.4 ms | 0.009 ms (1,930x) | 0.008 ms (2,171x) | 195.8 ms (11x slower) | 12.0 ms (1.4x) |
-| enron | 12.0 ms | 0.048 ms (251x) | 0.049 ms (245x) | 172.0 ms (14x slower) | 13.0 ms (1.1x slower) |
-| please | 11.5 ms | 0.045 ms (255x) | 0.050 ms (230x) | 184.3 ms (16x slower) | 13.4 ms (1.2x slower) |
-| california | 10.7 ms | 0.004 ms (2,670x) | 0.004 ms (2,670x) | 186.8 ms (17x slower) | 1.2 ms (9.1x) |
-| contract | 12.0 ms | 0.007 ms (1,717x) | 0.007 ms (1,717x) | 190.8 ms (16x slower) | 12.0 ms (1.0x) |
-| arbitration | 10.7 ms | 0.001 ms (10,725x) | 0.001 ms (10,725x) | 197.4 ms (18x slower) | 0.88 ms (12x) |
-| subpoena | 13.5 ms | 0.001 ms (13,543x) | 0.001 ms (13,543x) | 195.4 ms (14x slower) | 0.68 ms (20x) |
-| "conference call" | 10.9 ms | 0.18 ms (60x) | 0.19 ms (58x) | 190.1 ms (17x slower) | 2.0 ms (5.5x) |
-| "natural gas" | 12.1 ms | 0.52 ms (23x) | 0.51 ms (24x) | 192.5 ms (16x slower) | 2.6 ms (4.7x) |
-| zzyzxqv | 10.5 ms | <0.001 ms (>10,542x) | <0.001 ms (>10,542x) | 184.1 ms (17x slower) | 0.58 ms (18x) |
+| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` | `opensearch` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| meeting | 17.4 ms | 0.009 ms (1,930x) | 0.008 ms (2,171x) | 195.8 ms (11x slower) | 12.0 ms (1.4x) | 12.6 ms (1.4x) |
+| enron | 12.0 ms | 0.048 ms (251x) | 0.049 ms (245x) | 172.0 ms (14x slower) | 13.0 ms (1.1x slower) | 14.0 ms (1.2x slower) |
+| please | 11.5 ms | 0.045 ms (255x) | 0.050 ms (230x) | 184.3 ms (16x slower) | 13.4 ms (1.2x slower) | 14.1 ms (1.2x slower) |
+| california | 10.7 ms | 0.004 ms (2,670x) | 0.004 ms (2,670x) | 186.8 ms (17x slower) | 1.2 ms (9.1x) | 3.1 ms (3.5x) |
+| contract | 12.0 ms | 0.007 ms (1,717x) | 0.007 ms (1,717x) | 190.8 ms (16x slower) | 12.0 ms (1.0x) | 11.5 ms (1.0x) |
+| arbitration | 10.7 ms | 0.001 ms (10,725x) | 0.001 ms (10,725x) | 197.4 ms (18x slower) | 0.88 ms (12x) | 2.8 ms (3.9x) |
+| subpoena | 13.5 ms | 0.001 ms (13,543x) | 0.001 ms (13,543x) | 195.4 ms (14x slower) | 0.68 ms (20x) | 2.6 ms (5.3x) |
+| "conference call" | 10.9 ms | 0.18 ms (60x) | 0.19 ms (58x) | 190.1 ms (17x slower) | 2.0 ms (5.5x) | 2.8 ms (3.8x) |
+| "natural gas" | 12.1 ms | 0.52 ms (23x) | 0.51 ms (24x) | 192.5 ms (16x slower) | 2.6 ms (4.7x) | 3.4 ms (3.6x) |
+| zzyzxqv | 10.5 ms | <0.001 ms (>10,542x) | <0.001 ms (>10,542x) | 184.1 ms (17x slower) | 0.58 ms (18x) | 2.4 ms (4.4x) |
 
 In brackets: how many times faster than the baseline on that query.
 
 ## Hit counts
 
-| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| meeting | 759 | 696 | 696 | 759 | 696 |
-| enron | 4,373 | 4,314 | 4,314 | 4,373 | 4,314 |
-| please | 4,221 | 4,183 | 4,183 | 4,221 | 4,183 |
-| california | 335 | 334 | 334 | 335 | 334 |
-| contract | 768 | 548 | 548 | 768 | 548 |
-| arbitration | 15 | 15 | 15 | 15 | 15 |
-| subpoena | 13 | 8 | 8 | 13 | 8 |
-| "conference call" | 124 | 122 | 122 | 124 | 122 |
-| "natural gas" | 360 | 369 | 369 | 360 | 369 |
-| zzyzxqv | 0 | 0 | 0 | 0 | 0 |
+| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` | `opensearch` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| meeting | 759 | 696 | 696 | 759 | 696 | 696 |
+| enron | 4,373 | 4,314 | 4,314 | 4,373 | 4,314 | 4,314 |
+| please | 4,221 | 4,183 | 4,183 | 4,221 | 4,183 | 4,183 |
+| california | 335 | 334 | 334 | 335 | 334 | 334 |
+| contract | 768 | 548 | 548 | 768 | 548 | 548 |
+| arbitration | 15 | 15 | 15 | 15 | 15 | 15 |
+| subpoena | 13 | 8 | 8 | 13 | 8 | 8 |
+| "conference call" | 124 | 122 | 122 | 124 | 122 | 122 |
+| "natural gas" | 360 | 369 | 369 | 360 | 369 | 369 |
+| zzyzxqv | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The baseline is a substring match ("meeting" also finds "meetings"), the index matches whole words, so the baseline finds more hits for common words. For phrases the index can find a few more, because it also matches "natural-gas" or a line break between the two words. `postgres_like` uses the baseline's rules and `postgres_fts` uses the index's word rules, so each should match its partner. `postgres_fts` can miss a phrase deep inside a very long email, because Postgres stops counting word positions after 16,383.
+The baseline is a substring match ("meeting" also finds "meetings"), the index matches whole words, so the baseline finds more hits for common words. For phrases the index can find a few more, because it also matches "natural-gas" or a line break between the two words. `postgres_like` uses the baseline's rules and `postgres_fts` uses the index's word rules, so each should match its partner. `postgres_fts` can miss a phrase deep inside a very long email, because Postgres stops counting word positions after 16,383. `opensearch` uses the index's word rules (a custom analyzer) and has no position limit, so it should match `index` exactly.
 
 ## Cold start: startup + N typical queries
 
@@ -60,6 +61,7 @@ The baseline is a substring match ("meeting" also finds "meetings"), the index m
 | `saved` | 0.02 s | 0.02 s | 0.09 s | from the 1st query |
 | `postgres_like` | 0.22 s | 19.1 s | 32 min | never |
 | `postgres_fts` | 0.04 s | 0.26 s | 22.8 s | from the 1st query |
+| `opensearch` | 0.04 s | 0.36 s | 32.3 s | from the 1st query |
 
 Estimated as startup + N x typical query time. Building the index costs time up front; this shows how quickly it pays for itself. "Only for the 1st query" / "only up to N queries" means the engine starts faster but is slower per query, so the baseline overtakes it after that.
 
@@ -76,3 +78,4 @@ Estimated as startup + N x typical query time. Building the index costs time up 
 | `saved` | 2026-11-29 14:31:31 | 1 | 50 | step6 |
 | `postgres_like` | 2026-11-30 12:40:40 | 1 | 5 | step7 |
 | `postgres_fts` | 2026-11-30 12:41:32 | 1 | 50 | step7 |
+| `opensearch` | 2026-11-30 15:40:25 | 1 | 50 | step8 |
