@@ -1,5 +1,5 @@
 """
-test_report.py - tests for report.py (Step 6).
+test_report.py - tests for report.py (Steps 6 and 7).
 
 Uses a made-up benchmark_results.csv in a temporary folder (no real data,
 and your real CSV is never touched), so it's safe to commit.
@@ -85,6 +85,24 @@ def test_numbers():
     assert report.break_even(base, saved) == 1      # starts faster, queries faster
     slow = dict(saved, load_s=5.0, median_ms={q: 500.0 for q in QUERIES})
     assert report.break_even(base, slow) is None    # slower at everything: never
+    assert report.cheaper_until(base, slow) is None
+    assert report.beats_baseline(base, slow) == "never"
+    assert report.beats_baseline(base, index) == "after 86 queries"
+    assert report.beats_baseline(base, saved) == "from the 1st query"
+    # Starts faster but is slower per query (like postgres_like on the full run):
+    # it wins the 1-query point, then the baseline is cheaper forever.
+    fast_start = dict(saved, load_s=0.01, median_ms={q: 1470.0 for q in QUERIES})
+    assert report.break_even(base, fast_start) is None
+    assert report.cheaper_until(base, fast_start) == 1
+    assert report.beats_baseline(base, fast_start) == "only for the 1st query"
+    # A smaller per-query gap keeps the lead longer:
+    # 0.01 + n*0.300 < 2.15 + n*0.2345 holds up to n = 32
+    longer = dict(saved, load_s=0.01, median_ms={q: 300.0 for q in QUERIES})
+    assert report.cheaper_until(base, longer) == 32
+    assert report.beats_baseline(base, longer) == "only up to 32 queries"
+    # Same speed per query but faster startup: ahead forever
+    same_q = dict(saved, load_s=1.0, median_ms={q: 234.5 for q in QUERIES})
+    assert report.beats_baseline(base, same_q) == "from the 1st query"
 
     assert report.fmt_ms(234.5) == "234.5 ms"
     assert report.fmt_ms(1234.5) == "1,234.5 ms"
@@ -94,6 +112,8 @@ def test_numbers():
     assert report.fmt_ms(0.0) == "<0.001 ms"
     assert report.fmt_x(782.4) == "782x"
     assert report.fmt_x(2.13) == "2.1x"
+    assert report.fmt_x(0.04) == "25x slower"      # slower than the baseline
+    assert report.fmt_x(0.5) == "2.0x slower"
     assert report.fmt_speedup(5.0, 0.0) == ">5,000x"
     assert report.fmt_s(22.29) == "22.3 s"
     assert report.fmt_s(0.35) == "0.35 s"
@@ -113,6 +133,32 @@ def test_warnings():
     ok = report.problems_and_notes(report.pick_latest(report.group_runs(as_strings(REAL_LIKE)), 255499))
     assert ok == [], ok
     print("warnings: OK")
+
+
+def test_postgres_engines():
+    """Step 7: PostgreSQL rows show up, RAM is marked as client only."""
+    rows = as_strings(REAL_LIKE
+                      + make_rows("postgres_like", "2026-11-30T01:00:00", 255499, 0.01, 40, 2500.0)
+                      + make_rows("postgres_fts", "2026-11-30T02:00:00", 255499, 0.01, 40, 5.0)
+                      # a faster-starting but slower-per-query postgres_like run, like the real one
+                      + make_rows("postgres_like", "2026-11-30T03:00:00", 10000, 0.01, 40, 1470.0)
+                      + make_rows("baseline", "2026-11-30T04:00:00", 10000, 2.15, 585, 234.5))
+    full = report.pick_latest(report.group_runs(rows), 255499)
+    assert [r["engine"] for r in full] == ["baseline", "index", "saved",
+                                           "postgres_like", "postgres_fts"]
+    assert report.fmt_ram(full[0]) == "585 MB"
+    assert report.fmt_ram(full[3]) == "40 MB (client)"
+    assert report.problems_and_notes(full) == []
+    small = report.pick_latest(report.group_runs(rows), 10000)
+    small_md = report.render_markdown(small, report.build_tables(small), [], 10000, "x.csv")
+    assert "| `postgres_like` |" in small_md
+    assert "only for the 1st query" in small_md
+    assert "from the 1st query" not in small_md, "postgres_like must not claim to win for good"
+    md = report.render_markdown(full, report.build_tables(full), [], 255499, "x.csv")
+    for expected in ["| `postgres_fts` |", "40 MB (client)", "47x", "11x slower",
+                     "database server's memory isn't included"]:
+        assert expected in md, f"missing in report: {expected!r}"
+    print("postgres engines: OK")
 
 
 def test_end_to_end():
@@ -147,5 +193,6 @@ if __name__ == "__main__":
     test_grouping_and_picking()
     test_numbers()
     test_warnings()
+    test_postgres_engines()
     test_end_to_end()
     print("all tests passed")

@@ -3,7 +3,7 @@
 - **Data:** 255,499 emails from the Enron dataset (deduplicated)
 - **Machine:** Apple M1, 8 GB RAM, macOS 27.0.1, Python 3.15.2
 - **Queries:** the same 10 queries for every engine (query set v1)
-- **Generated:** 2026-11-29 by `report.py` from `benchmark_results.csv`
+- **Generated:** 2026-11-30 by `report.py` from `benchmark_results.csv`
 
 ## Summary
 
@@ -12,42 +12,44 @@
 | `baseline` | Linear scan: substring check on every email | 1.99 s | 585 MB | 230.0 ms | (reference) |
 | `index` | Inverted index, built from emails.jsonl at startup | 22.3 s | 664 MB | 0.30 ms | 772x |
 | `saved` | Inverted index, loaded from a saved file | 0.44 s | 506 MB | 0.29 ms | 803x |
+| `postgres_like` | PostgreSQL `ILIKE '%word%'`, no index (reads every row) | 0.07 s | 63 MB (client) | 1,479.3 ms | 6.4x slower |
+| `postgres_fts` | PostgreSQL full-text search (`tsvector` + GIN index) | 0.07 s | 65 MB (client) | 23.9 ms | 9.6x |
 
-Startup = loading the emails (baseline), building the index (`index`) or reading the saved index file (`saved`). Typical query = median of the 10 per-query medians below.
+Startup = loading the emails (baseline), building the index (`index`) or reading the saved index file (`saved`). Typical query = median of the 10 per-query medians below. For PostgreSQL, startup is only connecting to a database that was loaded beforehand (a one-time cost, like saving the index file), and peak RAM is only the Python client: the database server's memory isn't included. Its query times include the round trip to the server in Docker.
 
 ## Time per query (median)
 
-| Query | `baseline` | `index` | `saved` |
-| --- | ---: | ---: | ---: |
-| meeting | 249.4 ms | 0.35 ms (706x) | 0.33 ms (749x) |
-| enron | 208.7 ms | 1.4 ms (150x) | 1.4 ms (153x) |
-| please | 239.1 ms | 1.4 ms (171x) | 1.4 ms (173x) |
-| california | 211.9 ms | 0.24 ms (898x) | 0.23 ms (910x) |
-| contract | 231.0 ms | 0.24 ms (951x) | 0.24 ms (963x) |
-| arbitration | 224.8 ms | 0.013 ms (17,294x) | 0.013 ms (17,294x) |
-| subpoena | 281.7 ms | 0.006 ms (46,950x) | 0.006 ms (46,950x) |
-| "conference call" | 229.0 ms | 7.8 ms (29x) | 8.0 ms (29x) |
-| "natural gas" | 242.4 ms | 16.0 ms (15x) | 16.3 ms (15x) |
-| zzyzxqv | 220.2 ms | <0.001 ms (>220,168x) | <0.001 ms (>220,168x) |
+| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| meeting | 249.4 ms | 0.35 ms (706x) | 0.33 ms (749x) | 3,952.0 ms (16x slower) | 26.0 ms (9.6x) |
+| enron | 208.7 ms | 1.4 ms (150x) | 1.4 ms (153x) | 3,761.6 ms (18x slower) | 73.0 ms (2.9x) |
+| please | 239.1 ms | 1.4 ms (171x) | 1.4 ms (173x) | 1,404.5 ms (5.9x slower) | 68.3 ms (3.5x) |
+| california | 211.9 ms | 0.24 ms (898x) | 0.23 ms (910x) | 1,437.6 ms (6.8x slower) | 19.9 ms (11x) |
+| contract | 231.0 ms | 0.24 ms (951x) | 0.24 ms (963x) | 1,436.7 ms (6.2x slower) | 21.8 ms (11x) |
+| arbitration | 224.8 ms | 0.013 ms (17,294x) | 0.013 ms (17,294x) | 1,533.7 ms (6.8x slower) | 11.2 ms (20x) |
+| subpoena | 281.7 ms | 0.006 ms (46,950x) | 0.006 ms (46,950x) | 1,496.3 ms (5.3x slower) | 10.4 ms (27x) |
+| "conference call" | 229.0 ms | 7.8 ms (29x) | 8.0 ms (29x) | 1,472.6 ms (6.4x slower) | 86.0 ms (2.7x) |
+| "natural gas" | 242.4 ms | 16.0 ms (15x) | 16.3 ms (15x) | 1,486.1 ms (6.1x slower) | 101.4 ms (2.4x) |
+| zzyzxqv | 220.2 ms | <0.001 ms (>220,168x) | <0.001 ms (>220,168x) | 1,421.8 ms (6.5x slower) | 0.66 ms (335x) |
 
 In brackets: how many times faster than the baseline on that query.
 
 ## Hit counts
 
-| Query | `baseline` | `index` | `saved` |
-| --- | ---: | ---: | ---: |
-| meeting | 30,037 | 27,861 | 27,861 |
-| enron | 114,436 | 112,591 | 112,591 |
-| please | 114,628 | 113,786 | 113,786 |
-| california | 19,187 | 19,098 | 19,098 |
-| contract | 28,123 | 20,319 | 20,319 |
-| arbitration | 1,096 | 1,091 | 1,091 |
-| subpoena | 714 | 501 | 501 |
-| "conference call" | 5,268 | 5,222 | 5,222 |
-| "natural gas" | 8,003 | 8,222 | 8,222 |
-| zzyzxqv | 0 | 0 | 0 |
+| Query | `baseline` | `index` | `saved` | `postgres_like` | `postgres_fts` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| meeting | 30,037 | 27,861 | 27,861 | 30,037 | 27,861 |
+| enron | 114,436 | 112,591 | 112,591 | 114,436 | 112,591 |
+| please | 114,628 | 113,786 | 113,786 | 114,628 | 113,786 |
+| california | 19,187 | 19,098 | 19,098 | 19,187 | 19,098 |
+| contract | 28,123 | 20,319 | 20,319 | 28,123 | 20,319 |
+| arbitration | 1,096 | 1,091 | 1,091 | 1,096 | 1,091 |
+| subpoena | 714 | 501 | 501 | 714 | 501 |
+| "conference call" | 5,268 | 5,222 | 5,222 | 5,268 | 5,210 |
+| "natural gas" | 8,003 | 8,222 | 8,222 | 8,003 | 8,219 |
+| zzyzxqv | 0 | 0 | 0 | 0 | 0 |
 
-The baseline is a substring match ("meeting" also finds "meetings"), the index matches whole words, so the baseline finds more hits for common words. For phrases the index can find a few more, because it also matches "natural-gas" or a line break between the two words.
+The baseline is a substring match ("meeting" also finds "meetings"), the index matches whole words, so the baseline finds more hits for common words. For phrases the index can find a few more, because it also matches "natural-gas" or a line break between the two words. `postgres_like` uses the baseline's rules and `postgres_fts` uses the index's word rules, so each should match its partner. `postgres_fts` can miss a phrase deep inside a very long email, because Postgres stops counting word positions after 16,383.
 
 ## Cold start: startup + N typical queries
 
@@ -56,8 +58,10 @@ The baseline is a substring match ("meeting" also finds "meetings"), the index m
 | `baseline` | 2.22 s | 25.0 s | 38 min | - |
 | `index` | 22.3 s | 22.3 s | 25.2 s | after 89 queries |
 | `saved` | 0.44 s | 0.47 s | 3.30 s | from the 1st query |
+| `postgres_like` | 1.54 s | 148.0 s | 247 min | only for the 1st query |
+| `postgres_fts` | 0.09 s | 2.45 s | 238.8 s | from the 1st query |
 
-Estimated as startup + N x typical query time. Building the index costs time up front; this shows how quickly it pays for itself.
+Estimated as startup + N x typical query time. Building the index costs time up front; this shows how quickly it pays for itself. "Only for the 1st query" / "only up to N queries" means the engine starts faster but is slower per query, so the baseline overtakes it after that.
 
 ## How it was measured
 
@@ -70,3 +74,5 @@ Estimated as startup + N x typical query time. Building the index costs time up 
 | `baseline` | 2026-11-29 14:33:41 | 1 | 5 | step6 |
 | `index` | 2026-11-29 14:34:56 | 1 | 50 | step6 |
 | `saved` | 2026-11-29 14:35:40 | 1 | 50 | step6 |
+| `postgres_like` | 2026-11-30 13:09:05 | 1 | 5 | step7 |
+| `postgres_fts` | 2026-11-30 13:22:40 | 1 | 50 | step7 |

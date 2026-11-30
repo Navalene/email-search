@@ -23,8 +23,8 @@ Usage (run from the project root, with the venv active):
   python report.py                  # the biggest data size in the CSV (the full run)
   python report.py --docs 10000     # the --limit 10000 runs instead
 
-Later engines (PostgreSQL in Step 7, OpenSearch in Step 8) show up in the
-report automatically once bench.py has saved a run for them.
+Later engines show up in the report automatically once bench.py has saved
+a run for them: postgres_like and postgres_fts (Step 7), OpenSearch (Step 8).
 """
 
 import argparse
@@ -43,7 +43,12 @@ DESCRIPTIONS = {
     "baseline": "Linear scan: substring check on every email",
     "index": "Inverted index, built from emails.jsonl at startup",
     "saved": "Inverted index, loaded from a saved file",
+    "postgres_like": "PostgreSQL `ILIKE '%word%'`, no index (reads every row)",
+    "postgres_fts": "PostgreSQL full-text search (`tsvector` + GIN index)",
 }
+# Engines that run in a separate database server. bench.py can only
+# measure its own Python process, so their RAM is the client side only.
+SERVER_ENGINES = ("postgres_like", "postgres_fts")
 BASELINE = "baseline"
 COLD_START_QUERIES = [1, 100, 10_000]
 RESULTS_DIR = Path("results")
@@ -139,18 +144,53 @@ def fmt_speedup(base_ms, ms):
 
 def break_even(base, other):
     """How many queries until (startup + n x query time) of `other` is
-    lower than the baseline's. 1 = cheaper from the very first query.
-    None = never (it's slower per query and not faster to start)."""
+    lower than the baseline's, and stays lower for every bigger n.
+    1 = cheaper from the very first query.
+    None = never for good (it's slower per query, so the baseline always
+    catches up in the end - see cheaper_until for an early lead)."""
     b_load, o_load = base["load_s"], other["load_s"]
     if b_load is None or o_load is None:
         return None
     b_q, o_q = typical_ms(base) / 1000, typical_ms(other) / 1000
+    if o_q > b_q:
+        return None
     if o_load + o_q < b_load + b_q:
         return 1
-    if o_q >= b_q:
+    if o_q == b_q:
         return None
     # smallest whole n with o_load + n*o_q < b_load + n*b_q
     return math.floor((o_load - b_load) / (b_q - o_q)) + 1
+
+
+def cheaper_until(base, other):
+    """For an engine that starts faster but is slower per query: the last
+    number of queries for which (startup + n x query time) is still lower
+    than the baseline's. After that the baseline is cheaper forever.
+    None = it never has an early lead."""
+    b_load, o_load = base["load_s"], other["load_s"]
+    if b_load is None or o_load is None:
+        return None
+    b_q, o_q = typical_ms(base) / 1000, typical_ms(other) / 1000
+    if o_q <= b_q or o_load >= b_load:
+        return None
+    # largest whole n with o_load + n*o_q < b_load + n*b_q
+    last = math.ceil((b_load - o_load) / (o_q - b_q)) - 1
+    return last if last >= 1 else None
+
+
+def beats_baseline(base, other):
+    """The text for the 'Beats the baseline' column."""
+    n = break_even(base, other)
+    if n == 1:
+        return "from the 1st query"
+    if n is not None:
+        return f"after {n:,} queries"
+    last = cheaper_until(base, other)
+    if last == 1:
+        return "only for the 1st query"
+    if last is not None:
+        return f"only up to {last:,} queries"
+    return "never"
 
 
 # ---------- formatting ----------
@@ -180,6 +220,8 @@ def fmt_s(s):
 def fmt_x(x):
     if x is None:
         return "n/a"
+    if x < 0.95:   # slower than the baseline: "25x slower" reads better than "0.04x"
+        return f"{fmt_x(1 / x)} slower"
     if x >= 10:
         return f"{x:,.0f}x"
     return f"{x:.1f}x"
@@ -187,6 +229,13 @@ def fmt_x(x):
 
 def fmt_mb(mb):
     return "n/a" if mb is None else f"{mb:,.0f} MB"
+
+
+def fmt_ram(run):
+    """Peak RAM, marked "(client)" for engines whose real work happens in a
+    database server that bench.py can't measure."""
+    text = fmt_mb(run["peak_ram_mb"])
+    return f"{text} (client)" if run["engine"] in SERVER_ENGINES and text != "n/a" else text
 
 
 def md_table(header, rows, align):
@@ -227,17 +276,22 @@ def build_tables(selected):
             f"`{r['engine']}`",
             DESCRIPTIONS.get(r["engine"], r["engine"]),
             fmt_s(r["load_s"]),
-            fmt_mb(r["peak_ram_mb"]),
+            fmt_ram(r),
             fmt_ms(typ),
             "(reference)" if r is base else fmt_speedup(base_typ, typ) if base else "n/a",
         ])
+    note = ("Startup = loading the emails (baseline), building the index (`index`) or "
+            "reading the saved index file (`saved`). Typical query = median of the "
+            f"{len(QUERIES)} per-query medians below.")
+    if any(e in SERVER_ENGINES for e in engines):
+        note += (" For PostgreSQL, startup is only connecting to a database that was loaded "
+                 "beforehand (a one-time cost, like saving the index file), and peak RAM is "
+                 "only the Python client: the database server's memory isn't included. Its "
+                 "query times include the round trip to the server in Docker.")
     tables.append((
         "Summary",
         ["Engine", "How it works", "Startup", "Peak RAM", "Typical query", "Faster than baseline"],
-        rows, "llrrrr",
-        "Startup = loading the emails (baseline), building the index (`index`) or "
-        "reading the saved index file (`saved`). Typical query = median of the "
-        f"{len(QUERIES)} per-query medians below.",
+        rows, "llrrrr", note,
     ))
 
     # 2. Per-query times
@@ -262,14 +316,19 @@ def build_tables(selected):
     # 3. Hit counts
     rows = [[f'"{q}"' if " " in q else q] + [f"{r['hits'][q]:,}" for r in selected]
             for q in QUERIES]
+    note = ("The baseline is a substring match (\"meeting\" also finds \"meetings\"), "
+            "the index matches whole words, so the baseline finds more hits for common "
+            "words. For phrases the index can find a few more, because it also matches "
+            "\"natural-gas\" or a line break between the two words.")
+    if any(e in SERVER_ENGINES for e in engines):
+        note += (" `postgres_like` uses the baseline's rules and `postgres_fts` uses the "
+                 "index's word rules, so each should match its partner. `postgres_fts` can "
+                 "miss a phrase deep inside a very long email, because Postgres stops "
+                 "counting word positions after 16,383.")
     tables.append((
         "Hit counts",
         ["Query"] + [f"`{e}`" for e in engines],
-        rows, "l" + "r" * len(engines),
-        "The baseline is a substring match (\"meeting\" also finds \"meetings\"), "
-        "the index matches whole words, so the baseline finds more hits for common "
-        "words. For phrases the index can find a few more, because it also matches "
-        "\"natural-gas\" or a line break between the two words.",
+        rows, "l" + "r" * len(engines), note,
     ))
 
     # 4. Cold start: startup + N queries
@@ -284,9 +343,7 @@ def build_tables(selected):
         if base is None or r is base:
             cells.append("-")
         else:
-            n = break_even(base, r)
-            cells.append("never" if n is None else
-                         "from the 1st query" if n == 1 else f"after {n:,} queries")
+            cells.append(beats_baseline(base, r))
         rows.append(cells)
     tables.append((
         "Cold start: startup + N typical queries",
@@ -294,7 +351,9 @@ def build_tables(selected):
         + ["Beats the baseline"],
         rows, "l" + "r" * (len(COLD_START_QUERIES) + 1),
         "Estimated as startup + N x typical query time. Building the index costs "
-        "time up front; this shows how quickly it pays for itself.",
+        "time up front; this shows how quickly it pays for itself. \"Only for the "
+        "1st query\" / \"only up to N queries\" means the engine starts faster but "
+        "is slower per query, so the baseline overtakes it after that.",
     ))
     return tables
 
@@ -382,7 +441,7 @@ def main():
     print(f"Report for {docs:,} emails on {m['machine']}, {m['ram_gb']} GB RAM, Python {m['python']}")
     print("Runs used (the latest complete run of each engine):")
     for r in selected:
-        print(f"  {r['engine']:<10} {r['timestamp'].replace('T', ' ')}   "
+        print(f"  {r['engine']:<14} {r['timestamp'].replace('T', ' ')}   "
               f"{r['runs']} measured runs per query")
     if not any(r["engine"] == BASELINE for r in selected):
         print("\nNOTE: no baseline run at this size, so there are no speedups.")
