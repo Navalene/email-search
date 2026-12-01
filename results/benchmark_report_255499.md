@@ -3,7 +3,7 @@
 - **Data:** 255,499 emails from the Enron dataset (deduplicated)
 - **Machine:** Apple M1, 8 GB RAM, macOS 27.0.1, Python 3.15.2
 - **Queries:** the same 10 queries for every engine (query set v1)
-- **Generated:** 2026-11-30 by `report.py` from `benchmark_results.csv`
+- **Generated:** 2026-12-01 by `report.py` from `benchmark_results.csv`
 
 ## Summary
 
@@ -64,6 +64,16 @@ The baseline is a substring match ("meeting" also finds "meetings"), the index m
 | `opensearch` | 0.08 s | 2.01 s | 195.3 s | from the 1st query |
 
 Estimated as startup + N x typical query time. Building the index costs time up front; this shows how quickly it pays for itself. "Only for the 1st query" / "only up to N queries" means the engine starts faster but is slower per query, so the baseline overtakes it after that.
+
+## Reindexing: PostgreSQL to OpenSearch
+
+| Method | How it works | Total time | Emails/s | Reading Postgres | Faster than naive | Index size | Searches during it | After a crash |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| naive | One request per email, `LIMIT/OFFSET` pages, 1 connection | 286.9 s | 890 | 23.1 s | (reference) | 393 MB | fail (old index deleted first) | starts over |
+| fast (1 worker) | Bulk requests, keyset pages, 1 worker (no parallelism) | 39.8 s | 6,423 | 5.91 s | 7.2x | 423 MB | keep working (alias swap) | resumes from checkpoint |
+| fast (4 workers) | Bulk requests, keyset pages, 4 parallel workers | 16.8 s | 15,172 | 8.42 s | 17x | 431 MB | keep working (alias swap) | resumes from checkpoint |
+
+Copying every email from PostgreSQL (the source of truth) into a fresh OpenSearch index, as you must after changing how text is split into words. Total time includes the final refresh and count check. The naive reindexer reads a page, then sends it, so its time is reading + sending. The fast one reads the next page while its workers send, so reading Postgres is hidden inside its total. It also turns OpenSearch's 1-second refresh off while loading and fills a new index behind an alias, swapping it in only when complete. Both build the same index: `opensearch_db.py --compare` shows 0 differences after each.
 
 ## How it was measured
 

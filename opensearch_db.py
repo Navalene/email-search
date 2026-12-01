@@ -1,5 +1,5 @@
 """
-opensearch_db.py - Step 8: OpenSearch, and a naive reindexer that fills it.
+opensearch_db.py - Steps 8 and 9: OpenSearch, and the naive reindexer.
 
 OpenSearch is a search server built on Lucene, the same inverted-index
 library behind Elasticsearch. It runs in Docker next to PostgreSQL.
@@ -20,8 +20,15 @@ has the first, deliberately NAIVE reindexer:
 
 It prints how its time splits between reading Postgres and sending to
 OpenSearch, and saves every reindex run to results/reindex_runs.csv.
-Step 9 fixes each problem above (bulk API, keyset pagination, parallel
-workers, checkpointing, alias swap) and measures the difference.
+Step 9's fast_reindex.py fixes each problem above (bulk API, keyset
+pagination, parallel workers, checkpointing, alias swap) and measures the
+difference. This naive version stays here, unchanged in how it works, so
+the "before" number can be measured again at any time.
+
+Step 9 change: after a fast reindex, "emails_all" is an ALIAS (a second
+name) pointing at a real index like "emails_all_v20261201093000123".
+Searching works the same through either. The naive reindexer now deletes
+whatever is behind the name (the alias's real index too) before it starts.
 
 Matching rules (chosen so ONLY the speed differs from my index):
   A custom analyzer splits text on everything that isn't A-Z, a-z or 0-9
@@ -96,6 +103,7 @@ class Client:
         self.host = parts.hostname or "127.0.0.1"
         self.port = parts.port or 9200
         self.conn: Optional[http.client.HTTPConnection] = None
+        self.sleep = time.sleep   # tests replace this, so retries don't really wait
 
     def _connection(self):
         if self.conn is None:
@@ -133,6 +141,13 @@ class Client:
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"} if data is not None else {}
         status, raw = self._send(method, path, data, headers)
+        for attempt in range(5):
+            # 429 = "too busy right now" (e.g. its memory is briefly full while
+            # it cleans up after a big reindex): wait a little and ask again.
+            if status != 429 or 429 in ok:
+                break
+            self.sleep(0.5 * 2 ** attempt)
+            status, raw = self._send(method, path, data, headers)
         answer = json.loads(raw) if raw else {}
         if status not in ok:
             reason = answer.get("error", answer) if isinstance(answer, dict) else answer
@@ -140,6 +155,15 @@ class Client:
                 reason = reason.get("reason", reason)
             raise OpenSearchError(f"{method} {path} -> HTTP {status}: {reason}")
         return answer
+
+    def bulk(self, ndjson: bytes, params=None):
+        """POST /_bulk with newline-separated JSON (an action line, then the
+        document, for every email). Returns (HTTP status, decoded answer):
+        the caller decides what to retry."""
+        path = "/_bulk" + ("?" + urlencode(params) if params else "")
+        status, raw = self._send("POST", path, ndjson,
+                                 {"Content-Type": "application/x-ndjson"})
+        return status, (json.loads(raw) if raw else {})
 
     def exists(self, path):
         """True if HEAD <path> answers 200 (used for "does this index exist?")."""
@@ -210,9 +234,38 @@ def server_version(client):
 
 
 def index_stats(client, index):
-    """(size on disk in bytes, number of segments) of an index."""
-    s = client.request("GET", f"/{index}/_stats/store,segments")["indices"][index]["primaries"]
-    return s["store"]["size_in_bytes"], s["segments"]["count"]
+    """(size on disk in bytes, number of segments) of an index, or of the
+    real index behind an alias: the segments (pieces of the index) that
+    searches use right now, read from the segment list. (Step 9 change:
+    the store size in _stats is only re-measured every 10 seconds, so right
+    after a fast reindex it was out of date and counted merged-away files.)"""
+    answer = client.request("GET", f"/{index}/_segments")
+    sizes = [seg["size_in_bytes"]
+             for idx in answer["indices"].values()
+             for copies in idx["shards"].values()
+             for copy in copies
+             for seg in copy["segments"].values() if seg.get("search")]
+    return sum(sizes), len(sizes)
+
+
+def alias_targets(client, name):
+    """The real indexes behind an alias (usually one), or [] if `name`
+    isn't an alias (a plain index, or nothing at all)."""
+    answer = client.request("GET", f"/_alias/{name}", ok=(200, 404))
+    if "error" in answer or "status" in answer:
+        return []
+    return sorted(answer)
+
+
+def delete_index_or_alias(client, name):
+    """Delete `name` whether it's a plain index (Step 8) or an alias
+    (Step 9). OpenSearch refuses DELETE on an alias, so for an alias the
+    real indexes behind it are deleted, and the alias goes with them."""
+    targets = alias_targets(client, name)
+    for target in targets:
+        client.request("DELETE", f"/{target}", ok=(200, 404))
+    if not targets:
+        client.request("DELETE", f"/{name}", ok=(200, 404))
 
 
 def ensure_meta_index(client):
@@ -249,7 +302,7 @@ def reindex(path=DEFAULT_DATA, limit=None, index=None, pg_table=None, quiet=Fals
     ensure_meta_index(client)
     client.request("DELETE", f"/{META_INDEX}/_doc/{index}", params={"refresh": "true"},
                    ok=(200, 404))
-    client.request("DELETE", f"/{index}", ok=(200, 404))
+    delete_index_or_alias(client, index)
     client.request("PUT", f"/{index}", index_body(docs))
     client.request("GET", f"/_cluster/health/{index}",
                    params={"wait_for_status": "green", "timeout": "60s"})
@@ -296,7 +349,7 @@ def reindex(path=DEFAULT_DATA, limit=None, index=None, pg_table=None, quiet=Fals
     total_s = time.perf_counter() - t_all
     client.request("PUT", f"/{META_INDEX}/_doc/{index}", {
         "docs": docs, "source_size": size, "source_mtime_ns": mtime_ns,
-        "pg_table": pg_table, "reindex_s": total_s, "method": "naive",
+        "pg_table": pg_table, "reindex_s": total_s, "method": "naive", "index": index,
         "loaded_at": dt.datetime.now().isoformat(timespec="seconds"),
     }, params={"refresh": "true"})
     finish_s = time.perf_counter() - t0
@@ -408,7 +461,8 @@ def cmd_reindex(data, limit, note):
         r = reindex(data, limit, note=note)
     except KeyboardInterrupt:
         sys.exit("\nStopped. The index is incomplete, so the benchmark will refuse it "
-                 "until a reindex finishes. (The naive reindexer can't resume: Step 9.)")
+                 "until a reindex finishes. (The naive reindexer can't resume; "
+                 "fast_reindex.py can.)")
     print()
     print(f"Reindexed {r['docs']:,} emails into {r['index']} (OpenSearch {r['version']})")
     print(f"Reindex time: {r['total_s']:.1f} s total = read Postgres {r['read_s']:.1f} s "
@@ -448,9 +502,10 @@ def cmd_compare(data, limit):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="OpenSearch reindexer and hit-count check (Step 8).")
+    parser = argparse.ArgumentParser(description="Naive OpenSearch reindexer and hit-count check (Steps 8-9).")
     parser.add_argument("--reindex", action="store_true",
-                        help="copy the PostgreSQL table into a new OpenSearch index (naive)")
+                        help="copy the PostgreSQL table into a new OpenSearch index (naive; "
+                             "the fast one is fast_reindex.py)")
     parser.add_argument("--compare", action="store_true",
                         help="compare hit counts with my index on the benchmark queries")
     parser.add_argument("--limit", type=int, default=None, help="only use the first N emails")

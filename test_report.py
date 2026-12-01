@@ -1,5 +1,5 @@
 """
-test_report.py - tests for report.py (Steps 6 to 8).
+test_report.py - tests for report.py (Steps 6 to 9).
 
 Uses a made-up benchmark_results.csv in a temporary folder (no real data,
 and your real CSV is never touched), so it's safe to commit.
@@ -183,13 +183,63 @@ def test_opensearch_engine():
     print("opensearch engine: OK")
 
 
+def reindex_row(method, timestamp, docs, total_s, read_s=1.0, index_mb=400.0):
+    """One fake results/reindex_runs.csv row (as strings, like DictReader)."""
+    return {"timestamp": timestamp, "method": method, "docs": str(docs),
+            "total_s": str(total_s), "read_s": str(read_s), "send_s": str(total_s - read_s),
+            "finish_s": "0.5", "docs_per_s": str(round(docs / total_s, 1)),
+            "index_mb": str(index_mb), "opensearch": "3.10.1", "machine": "Apple M1",
+            "ram_gb": "8", "os": "macOS 26", "python": "3.15.2", "note": ""}
+
+
+# Shaped like the real Step 8 naive runs plus Step 9 fast runs
+REINDEX_ROWS = [
+    reindex_row("naive", "2026-11-30T10:00:00", 255499, 400.0),          # older: ignored
+    reindex_row("naive", "2026-11-30T11:00:00", 255499, 286.9, 23.1, 393.0),
+    reindex_row("naive", "2026-11-30T11:30:00", 10000, 14.9, 0.2, 15.0),
+    reindex_row("fast (4 workers)", "2026-12-01T10:00:00", 255499, 30.0, 9.0, 380.0),
+    reindex_row("fast (1 worker)", "2026-12-01T09:00:00", 255499, 60.0, 9.5, 381.0),
+    reindex_row("fast (4 workers), resumed", "2026-12-01T11:00:00", 255499, 5.0),  # left out
+    reindex_row("fast (4 workers)", "2026-12-01T08:00:00", 10000, 1.6, 0.1, 15.0),
+]
+
+
+def test_reindex_table():
+    """Step 9: naive vs fast reindexing, from results/reindex_runs.csv."""
+    full = report.pick_reindex_runs(REINDEX_ROWS, 255499)
+    assert [r["method"] for r in full] == ["naive", "fast (1 worker)", "fast (4 workers)"]
+    assert full[0]["total_s"] == "286.9"                 # the newer naive run
+    assert report.method_workers("fast (4 workers)") == 4
+    assert report.method_workers("fast (1 worker), resumed") == 1
+    assert report.method_workers("naive") == 0
+    title, header, rows, align, note = report.build_reindex_table(full) or ("", [], [], "", "")
+    assert title.startswith("Reindexing") and len(header) == len(align) == len(rows[0])
+    assert rows[0][:6] == ["naive", report.REINDEX_METHODS["naive"][0], "286.9 s", "891", "23.1 s",
+                           "(reference)"]
+    assert rows[1][1].endswith("1 worker (no parallelism)") and rows[1][5] == "4.8x"
+    assert rows[2][1].endswith("4 parallel workers") and rows[2][2:6] == [
+        "30.0 s", "8,517", "9.00 s", "9.6x"]
+    assert rows[2][7] == "keep working (alias swap)" and rows[0][7].startswith("fail")
+    small = report.pick_reindex_runs(REINDEX_ROWS, 10000)
+    table = report.build_reindex_table(small)
+    assert table is not None and table[2][1][5] == "9.3x"
+    assert report.pick_reindex_runs(REINDEX_ROWS, 777) == []
+    assert report.build_reindex_table([]) is None
+    # Only fast runs (no naive at that size): no speedup, no crash
+    only_fast = report.build_reindex_table(report.pick_reindex_runs(REINDEX_ROWS[3:4], 255499))
+    assert only_fast is not None and only_fast[2][0][5] == "n/a"
+    print("reindex table: OK")
+
+
 def test_end_to_end():
     with tempfile.TemporaryDirectory() as folder:
         csv_path = Path(folder) / "benchmark_results.csv"
         out = Path(folder) / "report.md"
+        no_reindex = Path(folder) / "missing.csv"   # not created: no reindex table
         write_csv(csv_path, REAL_LIKE + make_rows("index", "2026-11-26T03:00:00", 10000, 1, 1, 0.1))
         result = subprocess.run(
-            [sys.executable, "report.py", "--csv", str(csv_path), "--out", str(out)],
+            [sys.executable, "report.py", "--csv", str(csv_path), "--out", str(out),
+             "--reindex-csv", str(no_reindex)],
             capture_output=True, text=True,
         )
         assert result.returncode == 0, result.stderr
@@ -200,6 +250,27 @@ def test_end_to_end():
                          "0.30 ms (782x)", "Apple M1, 8 GB RAM"]:
             assert expected in md, f"missing in report: {expected!r}"
         assert "Warning" not in md
+        assert "Reindexing" not in md
+
+        # with reindex runs: the before/after table is added
+        reindex_csv = Path(folder) / "reindex_runs.csv"
+        with reindex_csv.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(REINDEX_ROWS[0]))
+            w.writeheader()
+            w.writerows(REINDEX_ROWS)
+        result = subprocess.run(
+            [sys.executable, "report.py", "--csv", str(csv_path), "--out", str(out),
+             "--reindex-csv", str(reindex_csv)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Reindex runs used" in result.stdout and "fast (4 workers)" in result.stdout
+        md = out.read_text(encoding="utf-8")
+        for expected in ["## Reindexing: PostgreSQL to OpenSearch", "| naive |",
+                         "| fast (4 workers) |", "| 9.6x |", "keep working (alias swap)",
+                         "resumes from checkpoint"]:
+            assert expected in md, f"missing in report: {expected!r}"
+        assert "resumed |" not in md
 
         # asking for a size that isn't there gives a clear error, not a crash
         result = subprocess.run(
@@ -217,5 +288,6 @@ if __name__ == "__main__":
     test_warnings()
     test_postgres_engines()
     test_opensearch_engine()
+    test_reindex_table()
     test_end_to_end()
     print("all tests passed")

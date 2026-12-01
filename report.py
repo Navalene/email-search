@@ -1,5 +1,5 @@
 """
-report.py - Steps 6 to 8: turn benchmark_results.csv into README-ready tables.
+report.py - Steps 6 to 9: turn benchmark_results.csv into README-ready tables.
 
 bench.py already measures every engine the same way and appends the
 numbers to benchmark_results.csv. This file never measures anything
@@ -13,6 +13,9 @@ engine on the same number of emails, and writes the comparison:
      substrings, the index matches whole words).
   4. "Cold start" cost: startup + N queries, and after how many queries
      building an index pays for itself.
+  5. Reindexing PostgreSQL -> OpenSearch (Steps 8-9): the naive reindexer
+     vs the fast one, read from results/reindex_runs.csv (which
+     opensearch_db.py and fast_reindex.py write).
 
 The tables are printed in the terminal and saved as Markdown in
 results/benchmark_report_<emails>.md, ready to paste into the README.
@@ -25,6 +28,7 @@ Usage (run from the project root, with the venv active):
 
 Later engines show up in the report automatically once bench.py has saved
 a run for them: postgres_like and postgres_fts (Step 7), opensearch (Step 8).
+The reindexing table shows up once a reindex of that many emails is saved.
 """
 
 import argparse
@@ -54,6 +58,15 @@ POSTGRES_ENGINES = ("postgres_like", "postgres_fts")
 BASELINE = "baseline"
 COLD_START_QUERIES = [1, 100, 10_000]
 RESULTS_DIR = Path("results")
+REINDEX_CSV = RESULTS_DIR / "reindex_runs.csv"
+# How each reindex method works, what searches see while it runs, and what
+# happens after a crash. Keyed by the method's first word ("fast (4 workers)" -> "fast").
+REINDEX_METHODS = {
+    "naive": ("One request per email, `LIMIT/OFFSET` pages, 1 connection",
+              "fail (old index deleted first)", "starts over"),
+    "fast": ("Bulk requests, keyset pages, parallel workers",
+             "keep working (alias swap)", "resumes from checkpoint"),
+}
 
 
 # ---------- reading the CSV ----------
@@ -123,6 +136,45 @@ def pick_latest(runs, docs):
         first_seen.setdefault(run["engine"], run["timestamp"])
     order = sorted(latest, key=lambda e: (e != BASELINE, first_seen[e], e))
     return [latest[e] for e in order]
+
+
+def read_reindex_runs(path):
+    """Rows of results/reindex_runs.csv, or [] if there's no such file yet."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def method_kind(method):
+    """'fast (4 workers)' -> 'fast'."""
+    return method.split(" ")[0]
+
+
+def method_workers(method):
+    """'fast (4 workers)' -> 4; 'naive' -> 0 (sorts first)."""
+    digits = "".join(c for c in method.split("(")[-1].split(" ")[0] if c.isdigit())
+    return int(digits) if "(" in method and digits else 0
+
+
+def pick_reindex_runs(rows, docs):
+    """The newest complete reindex of each method on exactly `docs` emails,
+    naive first, then fast runs by number of workers. Resumed runs are left
+    out: their time only covers the part after the restart."""
+    latest = {}
+    for row in sorted(rows, key=lambda r: r.get("timestamp", "")):
+        method = row.get("method", "")
+        if not method or "resumed" in method:
+            continue
+        try:
+            if int(row["docs"]) != docs or float(row["total_s"]) <= 0:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        latest[method] = row
+    return [latest[m] for m in sorted(latest, key=lambda m: (method_kind(m) != "naive",
+                                                             method_workers(m), m))]
 
 
 # ---------- numbers ----------
@@ -263,6 +315,46 @@ def text_table(header, rows, align):
 
 
 # ---------- building the report ----------
+
+def build_reindex_table(runs):
+    """Table 5: naive vs fast reindexing, or None if there are no runs."""
+    if not runs:
+        return None
+    naive = next((r for r in runs if method_kind(r["method"]) == "naive"), None)
+    rows = []
+    for r in runs:
+        total = float(r["total_s"])
+        how, during, crash = REINDEX_METHODS.get(method_kind(r["method"]), (r["method"], "?", "?"))
+        if method_kind(r["method"]) == "fast":
+            workers = method_workers(r["method"])
+            how = how.replace("parallel workers", "1 worker (no parallelism)" if workers == 1
+                              else f"{workers} parallel workers")
+        rows.append([
+            r["method"],
+            how,
+            fmt_s(total),
+            f"{float(r['docs']) / total:,.0f}",
+            fmt_s(to_float(r.get("read_s"))),
+            "(reference)" if r is naive else
+            fmt_x(float(naive["total_s"]) / total) if naive else "n/a",
+            fmt_mb(to_float(r.get("index_mb"))),
+            during,
+            crash,
+        ])
+    return (
+        "Reindexing: PostgreSQL to OpenSearch",
+        ["Method", "How it works", "Total time", "Emails/s", "Reading Postgres",
+         "Faster than naive", "Index size", "Searches during it", "After a crash"],
+        rows, "llrrrrrll",
+        "Copying every email from PostgreSQL (the source of truth) into a fresh OpenSearch "
+        "index, as you must after changing how text is split into words. Total time includes "
+        "the final refresh and count check. The naive reindexer reads a page, then sends it, "
+        "so its time is reading + sending. The fast one reads the next page while its workers "
+        "send, so reading Postgres is hidden inside its total. It also turns OpenSearch's "
+        "1-second refresh off while loading and fills a new index behind an alias, swapping "
+        "it in only when complete. Both build the same index: `opensearch_db.py --compare` "
+        "shows 0 differences after each.",
+    )
 
 def build_tables(selected):
     base = next((r for r in selected if r["engine"] == BASELINE), None)
@@ -428,6 +520,8 @@ def main():
     parser.add_argument("--docs", type=int, default=None,
                         help="which data size to report, e.g. 10000 (default: the biggest in the CSV)")
     parser.add_argument("--csv", default=str(RESULTS_CSV), help="path to benchmark_results.csv")
+    parser.add_argument("--reindex-csv", default=str(REINDEX_CSV),
+                        help="path to reindex_runs.csv (Steps 8-9)")
     parser.add_argument("--out", default=None,
                         help="Markdown file to write (default: results/benchmark_report_<docs>.md)")
     args = parser.parse_args()
@@ -444,6 +538,10 @@ def main():
                  f"Sizes found: {', '.join(f'{s:,}' for s in sizes)}")
 
     tables = build_tables(selected)
+    reindex_runs = pick_reindex_runs(read_reindex_runs(args.reindex_csv), docs)
+    reindex_table = build_reindex_table(reindex_runs)
+    if reindex_table:
+        tables.append(reindex_table)
     warnings = problems_and_notes(selected)
 
     m = selected[0]
@@ -452,6 +550,10 @@ def main():
     for r in selected:
         print(f"  {r['engine']:<14} {r['timestamp'].replace('T', ' ')}   "
               f"{r['runs']} measured runs per query")
+    if reindex_runs:
+        print("Reindex runs used (the latest of each method):")
+        for r in reindex_runs:
+            print(f"  {r['method']:<18} {r['timestamp'].replace('T', ' ')}")
     if not any(r["engine"] == BASELINE for r in selected):
         print("\nNOTE: no baseline run at this size, so there are no speedups.")
     for w in warnings:
