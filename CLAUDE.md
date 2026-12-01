@@ -32,15 +32,28 @@ public GitHub write-up.
 
 ```
 email-search/
-├── .gitignore         # ignores data/, .venv/, __pycache__/, benchmark_results.csv, .DS_Store, .vscode/
-├── README.md          # public description + how to get the data
-├── CLAUDE.md          # this file
-├── parse_emails.py    # Step 2: raw maildir -> data/emails.jsonl
-└── data/              # NEVER committed
-    ├── maildir/                       # unpacked Enron emails (~150 employee folders)
-    ├── enron_mail_20150507.tar.gz     # original download (optional to keep)
-    └── emails.jsonl                   # clean parsed emails, one JSON object per line
+├── .gitignore              # ignores data/, .venv/, __pycache__/, benchmark_results.csv, .DS_Store, .vscode/
+├── README.md               # public write-up with results (Step 10)
+├── CLAUDE.md               # this file
+├── requirements.txt        # psycopg[binary]
+├── parse_emails.py         # Step 2: raw maildir -> data/emails.jsonl
+├── bench.py                # Step 3: benchmark any engine on the fixed 10 queries
+├── baseline_search.py      # Step 3: linear scan
+├── index_search.py         # Step 4: inverted index + phrase search
+├── saved_search.py         # Step 5: save/load the index (data/index_all.idx)
+├── report.py               # Steps 6-9: results tables -> results/benchmark_report_<N>.md
+├── postgres_db.py, postgres_like_search.py, postgres_fts_search.py   # Step 7
+├── opensearch_db.py, opensearch_search.py                           # Step 8 (naive reindexer)
+├── fast_reindex.py         # Step 9: fast reindexer
+├── check_readme.py         # Step 10: README tables match the report, links work
+├── test_*.py               # tests, made-up data only
+├── results/                # committed: reports + reindex_runs.csv
+└── data/                   # NEVER committed (maildir, emails.jsonl, saved index)
 ```
+
+Docker containers: `email-pg` (PostgreSQL 18, port 5433) and `email-os`
+(OpenSearch 3.10.1, port 9200). Start with `docker start <name>`. New VS Code
+terminals may need `source ~/.zshrc` before `docker` is found.
 
 ## Data rules
 
@@ -55,40 +68,18 @@ email-search/
 
 ## Progress
 
-- [x] **Step 1: Project setup.** Folder, venv, .gitignore, README, git, data unpacked
-- [x] **Step 2: Parse the emails.** `parse_emails.py`, committed
-  - 517,401 raw files → **255,499 unique emails**
-  - 261,902 duplicates removed, 0 parse failures
-  - Output: `data/emails.jsonl`, 593 MB
-  - Full parse time: ~134 s (~3,900 files/sec)
-- [ ] **Step 3: Baseline search** ← NEXT
-- [ ] Step 4: Inverted index from scratch
-- [ ] Step 5: Save/load index to disk, time the build
-- [ ] Step 6: Benchmark my engine vs the baseline
-- [ ] Step 7: PostgreSQL in Docker (`LIKE` vs built-in full-text search)
-- [ ] Step 8: OpenSearch in Docker + naive reindexer
-- [ ] Step 9: Optimize the reindexer (bulk API, keyset pagination, parallel
-      workers, checkpointing, alias swap)
-- [ ] Step 10: README write-up with results tables, push to GitHub
+All 10 steps done. Full results: `results/benchmark_report_255499.md`.
 
-## Step 3 plan (next)
-
-Two files:
-
-1. `bench.py`: reusable benchmark tool
-   - fixed list of ~10 queries (common words like "meeting", rare words like
-     "arbitration", a couple of two-word phrases), the same for every engine
-   - warm-up runs (thrown away), then measured runs
-   - reports median and p95 per query, plus hit counts
-   - appends results + machine info to `benchmark_results.csv`
-2. `baseline_search.py`: the slow linear scan
-   - loads `data/emails.jsonl` into memory (time the load)
-   - lowercase substring match on subject + body for every email
-   - run via `bench.py`: test with `--limit 10000` first, then the full set
-   - use fewer measured runs (~5) because each search scans everything
-   - watch RAM; if the Mac struggles, benchmark a fixed subset and say so in the README
-
-Commit message: `Add baseline linear-scan search and benchmark tool`
+- [x] Step 1: Project setup
+- [x] Step 2: Parse the emails: 517,401 raw files -> 255,499 unique (~134 s)
+- [x] Step 3: Baseline search: 230 ms typical query
+- [x] Step 4: Inverted index: 0.30 ms (772x), 22.3 s build
+- [x] Step 5: Save/load the index: 0.44 s load, 0.29 ms (803x)
+- [x] Step 6: Benchmark report (`report.py`)
+- [x] Step 7: PostgreSQL: `ILIKE` 1,479 ms (6.4x slower), full-text 23.9 ms (9.6x)
+- [x] Step 8: OpenSearch 19.5 ms (12x), naive reindex 286.9 s
+- [x] Step 9: Fast reindex 16.8 s with 4 workers (17x), 39.8 s with 1 (7.2x)
+- [x] Step 10: README write-up
 
 ## Benchmark rules (for real, repeatable numbers)
 
